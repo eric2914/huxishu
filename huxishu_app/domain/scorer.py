@@ -1,5 +1,5 @@
 """
-胡希恕经方贝叶斯统一打分器（独立模块 · 含阴性排除、场景适配折损、方剂聚合后验与熵减动态追问）
+3. 领域推理层：专属性×覆盖度打分 + 贝叶斯后验、方剂聚合与期望熵减追问。
 """
 
 from __future__ import annotations
@@ -8,19 +8,14 @@ import math
 from collections import defaultdict
 from typing import Any
 
-NEGATION_PREFIXES: tuple[str, ...] = ("绝无", "并无", "反不", "不", "无", "非", "未", "莫")
-
-NEGATIVE_CONCEPT_EXPAND: dict[str, list[str]] = {
-    "口渴": ["口渴", "渴", "大渴", "渴欲饮水", "口燥渴", "烦渴欲饮"],
-    "渴": ["渴", "口渴", "大渴", "渴欲饮水"],
-    "恶寒": ["恶寒", "微恶寒", "啬啬恶寒", "洒淅恶寒"],
-    "发热": ["发热", "身热", "身大热", "潮热", "发热恶寒"],
-    "汗出": ["汗出", "自汗出", "大汗出", "汗自出"],
-    "呕": ["呕", "呕吐", "干呕", "心烦喜呕"],
-    "呕吐": ["呕", "呕吐", "干呕", "心烦喜呕"],
-    "下利": ["下利", "自下利", "下利清谷", "下利不止"],
-    "大便干": ["大便硬", "大便难", "大便坚", "大便秘结", "燥屎内结"],
-}
+from huxishu_app.config import DEFAULT_THRESHOLDS
+from huxishu_app.domain.normalizer import (
+    NEGATION_PREFIXES,
+    extract_negative_targets,
+    find_valid_matching_terms,
+    is_pulse_symptom,
+    split_and_clean_formulas,
+)
 
 # 《金匮》痰饮/水气专篇前缀与对应的临床水饮指征关键词
 WATER_DRINK_CHAPTER_PREFIXES: tuple[str, ...] = ("金匮-12-", "金匮-14-")
@@ -39,27 +34,6 @@ WATER_DRINK_CLUE_KWS: tuple[str, ...] = (
     "吐",
     "涎",
 )
-
-
-def is_pulse_symptom(name: str) -> bool:
-    return any(k in name for k in ("脉", "趺阳", "寸口", "关上", "尺中"))
-
-
-def extract_negative_targets(raw_symptoms: list[str]) -> set[str]:
-    targets: set[str] = set()
-    for raw in raw_symptoms:
-        s = raw.strip()
-        if not s:
-            continue
-        for prefix in NEGATION_PREFIXES:
-            if s.startswith(prefix) and len(s) > len(prefix):
-                base = s[len(prefix) :].strip()
-                if base:
-                    targets.add(base)
-                    for ext in NEGATIVE_CONCEPT_EXPAND.get(base, []):
-                        targets.add(ext)
-                break
-    return targets
 
 
 def _has_water_drink_clues(raw_symptoms: list[str]) -> bool:
@@ -82,6 +56,101 @@ def _shannon_entropy(probs: list[float]) -> float:
     return h
 
 
+def score_recalled_clauses(
+    rows: list[dict[str, Any]],
+    exact_terms: list[str],
+    norm_terms: list[str],
+    formula_cnt_map: dict[str, int],
+) -> dict[str, list[dict[str, Any]]]:
+    """对图谱召回的原始条文执行否定词反转拦截与【专属性封顶 × 覆盖度】综合打分。"""
+    prescription_clauses: list[dict[str, Any]] = []
+    warning_only_clauses: list[dict[str, Any]] = []
+
+    for raw_row in rows:
+        r = dict(raw_row)
+        formulas = split_and_clean_formulas(r.pop("raw_formulas", []))
+        sym_items = r.pop("matched_sym_items", [])
+        total_core = int(r.get("total_core_count") or 0)
+
+        matched_names: list[str] = []
+        matched_sym_details: list[dict[str, Any]] = []
+        hit_core_count = 0
+        specificity_score = 0.0
+
+        for item in sym_items:
+            sname = item.get("symptom")
+            if not sname or sname in matched_names:
+                continue
+
+            is_exact, valid_input_terms = find_valid_matching_terms(
+                sname, exact_terms, norm_terms
+            )
+            if not valid_input_terms:
+                continue
+
+            matched_names.append(sname)
+            matched_sym_details.append(
+                {"symptom": sname, "necessity": item.get("necessity")}
+            )
+            is_core = item.get("necessity") == "CORE"
+            if is_core:
+                hit_core_count += 1
+
+            node_weight = 1.0 / formula_cnt_map.get(sname, 1)
+
+            if is_exact:
+                base_weight = node_weight
+                match_mult = 1.2
+            else:
+                known_input_weights = [
+                    1.0 / formula_cnt_map[t]
+                    for t in valid_input_terms
+                    if t in formula_cnt_map
+                ]
+                base_weight = (
+                    min(node_weight, max(known_input_weights))
+                    if known_input_weights
+                    else node_weight
+                )
+                match_mult = 0.5
+
+            necessity_mult = 1.2 if is_core else 0.6
+            specificity_score += base_weight * necessity_mult * match_mult
+
+        if not matched_names:
+            continue
+
+        if total_core > 0:
+            coverage_ratio = min(hit_core_count / total_core, 1.0)
+        else:
+            coverage_ratio = min(len(matched_names) / max(len(matched_names), 3), 1.0)
+
+        final_score = specificity_score * (0.4 + 0.6 * coverage_ratio)
+
+        r["formulas"] = formulas
+        r["matched_symptoms"] = matched_names
+        r["matched_sym_details"] = matched_sym_details
+        r["hit_core_count"] = hit_core_count
+        r["total_core_count"] = total_core
+        r["coverage_ratio"] = round(coverage_ratio, 2)
+        r["specificity_score"] = round(specificity_score, 4)
+        r["final_score"] = round(final_score, 4)
+
+        if formulas:
+            prescription_clauses.append(r)
+        else:
+            warning_only_clauses.append(r)
+
+    sort_key = lambda x: (x["final_score"], x["coverage_ratio"], len(x["matched_symptoms"]))
+    prescription_clauses.sort(key=sort_key, reverse=True)
+    warning_only_clauses.sort(key=sort_key, reverse=True)
+
+    return {
+        "prescription_clauses": prescription_clauses,
+        "warning_only_clauses": warning_only_clauses,
+    }
+
+
 class BayesianScorer:
     """带阴性证据排除、场景适配折损、方剂聚合后验与熵减追问的平滑朴素贝叶斯打分器。"""
 
@@ -93,8 +162,8 @@ class BayesianScorer:
         p_negated_core: float = 0.15,
         alpha: float = 3.0,
         pulse_weight: float = 1.0,
-        temperature: float = 2.5,
-        context_mismatch_penalty: float = -3.5,
+        temperature: float = DEFAULT_THRESHOLDS.bayes_temperature,
+        context_mismatch_penalty: float = DEFAULT_THRESHOLDS.context_mismatch_penalty,
     ) -> None:
         self.p_hit_core = p_hit_core
         self.p_hit_other = p_hit_other
@@ -188,7 +257,6 @@ class BayesianScorer:
                         }
                     )
 
-            # 场景适配折损：痰饮/水气专篇条文在无任何水饮指征的输入下适度降权
             if cid.startswith(WATER_DRINK_CHAPTER_PREFIXES) and not input_has_water_clue:
                 delta = self.context_mismatch_penalty
                 log_odds += delta
@@ -223,10 +291,6 @@ class BayesianScorer:
         scored_clauses: list[dict[str, Any]],
         top_k: int = 6,
     ) -> list[dict[str, Any]]:
-        """
-        将条文级后验概率按方剂名聚合，方便临床直接对比“整首方剂”的总支持度。
-        单条条文含多首方剂时均分该条后验，避免重复计数。
-        """
         if not scored_clauses:
             return []
 
@@ -265,16 +329,16 @@ class BayesianScorer:
         top_k: int = 6,
         min_eig: float = 0.01,
     ) -> dict[str, Any]:
-        """基于期望信息增益（Expected Information Gain / 熵减）推荐下一句最值得追问的症状。"""
         if not scored_clauses:
             return {"current_entropy": 0.0, "questions": []}
 
         raw_probs = [max(float(c.get("posterior_prob") or 0.0), 0.0) for c in scored_clauses]
         total_p = sum(raw_probs)
-        if total_p <= 1e-12:
-            probs = [1.0 / len(scored_clauses)] * len(scored_clauses)
-        else:
-            probs = [p / total_p for p in raw_probs]
+        probs = (
+            [1.0 / len(scored_clauses)] * len(scored_clauses)
+            if total_p <= 1e-12
+            else [p / total_p for p in raw_probs]
+        )
 
         h_now = _shannon_entropy(probs)
         total_clauses = int(bg_stats.get("total_clauses") or 100)
@@ -301,7 +365,6 @@ class BayesianScorer:
         ranked_questions: list[dict[str, Any]] = []
         for sym in candidate_syms:
             p_bg = min(max(self._bg_prob(sym, total_clauses, sym_counts), 0.02), 0.5)
-
             like_yes = [
                 self.p_hit_core if sym in core_set else p_bg
                 for core_set in clause_core_sets

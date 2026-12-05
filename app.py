@@ -13,10 +13,10 @@ from typing import Any
 
 import streamlit as st
 
-from closed_loop_diagnosis import ClosedLoopDiagnosisEngine
-from huxishu_analytics import HuXishuAnalytics
-from huxishu_graph_service import HuXishuGraphService
-from llm_symptom_extractor import extract_symptoms_from_text
+from huxishu_app.db import Neo4jClient
+from huxishu_app.services.analytics_service import AnalyticsService
+from huxishu_app.services.diagnosis_service import DiagnosisService
+from huxishu_app.services.llm_service import extract_symptoms_from_text
 
 
 # ==============================================================================
@@ -82,17 +82,17 @@ WANG_WEN_QUICK_GROUPS: dict[str, list[str]] = {
 
 
 # ==============================================================================
-# 缓存数据库连接与分析结果
+# 缓存服务实例与分析结果
 # ==============================================================================
 @st.cache_resource
-def get_graph_service() -> HuXishuGraphService:
-    return HuXishuGraphService()
+def get_diagnosis_service() -> DiagnosisService:
+    return DiagnosisService(Neo4jClient())
 
 
 @st.cache_data(ttl=3600)
 def load_cached_analytics() -> dict[str, Any]:
-    svc = get_graph_service()
-    analytics = HuXishuAnalytics(svc)
+    svc = get_diagnosis_service()
+    analytics = AnalyticsService(svc.db)
     return {
         "herb_diffs": analytics.analyze_single_herb_diff(min_base_herbs=2, limit=30),
         "lookalike_pairs": analytics.find_lookalike_conflicting_formulas(min_shared_symptoms=2, limit=25),
@@ -105,23 +105,7 @@ def load_cached_analytics() -> dict[str, Any]:
 @st.cache_data(ttl=3600)
 def fetch_clause_academic_notes(clause_ids: tuple[str, ...]) -> dict[str, dict[str, Any]]:
     """补充拉取候选条文的原文、省文继承（inherited_context）与胡老校勘批注（textual_criticism）。"""
-    if not clause_ids:
-        return {}
-    svc = get_graph_service()
-    rows = svc._query(
-        """
-        MATCH (c:Clause)
-        WHERE c.clause_id IN $cids
-        OPTIONAL MATCH (c)-[:HAS_SYMPTOM {necessity: 'CORE'}]->(s:Symptom)
-        RETURN c.clause_id AS clause_id,
-               c.evidence_quote AS evidence_quote,
-               c.inherited_context AS inherited_context,
-               c.textual_criticism AS textual_criticism,
-               collect(DISTINCT s.name) AS all_core_symptoms
-        """,
-        {"cids": list(clause_ids)},
-    )
-    return {r["clause_id"]: r for r in rows}
+    return get_diagnosis_service().get_clause_academic_notes(list(clause_ids))
 
 
 def parse_symptoms(raw_text: str) -> list[str]:
@@ -255,8 +239,7 @@ with tab_diag:
     if not symptoms:
         st.info("请在上方输入至少一个症状（或从左侧边栏选择预设医案 / AI 病历拆词 / 望闻诊快捷选词）。")
     else:
-        svc = get_graph_service()
-        engine = ClosedLoopDiagnosisEngine(svc)
+        engine = get_diagnosis_service()
 
         with st.spinner("正在执行跨书模糊召回、贝叶斯后验评估、熵减追问计算与 Layer B 红线校验..."):
             result = engine.run_closed_loop(symptoms, top_clauses=top_k)
@@ -355,13 +338,12 @@ with tab_diag:
 
         st.divider()
 
-        # 4. 左右分栏：左侧处方条文排序（含方剂聚合后验 & 阴性排除/场景折损白盒提示），右侧 Layer B 预警
+        # 4. 左右分栏：左侧处方条文排序，右侧 Layer B 预警
         col_left, col_right = st.columns([3, 2])
 
         with col_left:
             st.subheader(f"2. 匹配条文排序（共召回有方条文 {result['recalled_prescription_total']} 条）")
 
-            # 方剂级贝叶斯聚合后验（汇总分散在多条条文里的同一首方剂）
             formula_posts = result.get("formula_posteriors") or []
             if formula_posts:
                 st.markdown("**🧮 方剂级贝叶斯聚合后验（Top 5）：**")
@@ -406,7 +388,6 @@ with tab_diag:
                         f"- **命中症状**：`{c['matched_symptoms']}`"
                     )
 
-                    # 白盒提示：触发阴性排除（NEG_EXCLUDE）时显式告警
                     if neg_excludes:
                         neg_lines = [
                             f"- `{e['symptom']}`（`{e['delta']:+.2f}`）：{e['note']}"
@@ -414,7 +395,6 @@ with tab_diag:
                         ]
                         st.warning("🔻 **贝叶斯阴性排除触发（反向降权依据）**：\n" + "\n".join(neg_lines))
 
-                    # 精简白盒证据账单（展示阳性命中、阴性排除与场景适配折损）
                     key_evs = [
                         e
                         for e in ev_breakdown
@@ -502,7 +482,7 @@ with tab_analytics:
 
     with sub_tab3:
         st.markdown("最频繁出现在禁忌红线、误治高发区及八纲分叉点上的**高信息增益问诊词**：")
-        st.dataframe(data["info_gain_symptoms"], use_container_width=True)
+        st.dataframe(data["info_gain_symptoms"], use_container_width=True, hide_index=True)
 
     with sub_tab4:
         mis = data["mistreatment_net"]
@@ -526,7 +506,7 @@ with tab_analytics:
 # TAB 3: 单方 / 单药深度检索
 # ------------------------------------------------------------------------------
 with tab_lookup:
-    svc = get_graph_service()
+    svc = get_diagnosis_service()
     col_f, col_h = st.columns(2)
 
     with col_f:
@@ -537,7 +517,19 @@ with tab_lookup:
             if not f_rows:
                 st.warning("未查到该方剂的八纲分布记录。")
             else:
-                st.dataframe(f_rows, use_container_width=True)
+                formatted_f_rows = [
+                    {
+                        "条文": row.get("clause_id") or "-",
+                        "出处": row.get("book") or "-",
+                        "病位": row.get("ep_position") or "-",
+                        "阴阳": row.get("ep_nature") or "-",
+                        "寒热": row.get("ep_cold_heat") or "-",
+                        "虚实": row.get("ep_deficiency_excess") or "-",
+                        "核心症": "、".join(row.get("core_symptoms") or []) or "-",
+                    }
+                    for row in f_rows
+                ]
+                st.dataframe(formatted_f_rows, use_container_width=True, hide_index=True)
 
     with col_h:
         st.subheader("单味药显式药证指征查询")
@@ -548,4 +540,16 @@ with tab_lookup:
             if not h_rows:
                 st.warning("未查到该药的显式指征记录。")
             else:
-                st.dataframe(h_rows, use_container_width=True)
+                formatted_h_rows = []
+                for row in h_rows:
+                    props = row.get("indication_props") or {}
+                    ind_text = props.get("indication") if isinstance(props, dict) else str(props)
+                    formatted_h_rows.append(
+                        {
+                            "药名": row.get("herb") or "-",
+                            "条文": row.get("clause_id") or "-",
+                            "药证指征": ind_text or "-",
+                            "原文依据": row.get("evidence_quote") or "-",
+                        }
+                    )
+                st.dataframe(formatted_h_rows, use_container_width=True, hide_index=True)
